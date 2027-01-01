@@ -12,7 +12,7 @@ import asyncio
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
 
 # ID канала Discord — единственная переменная, которую нужно добавить вручную
-CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID", "0"))
+CHANNEL_ID = 1587946540775903342
 
 # Секрет для проверки подписи GitHub (необязательно)
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
