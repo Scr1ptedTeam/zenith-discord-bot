@@ -197,7 +197,7 @@ async def handle_github_webhook(request: web.Request) -> web.Response:
         return web.Response(status=400, text="Invalid JSON")
 
     action = payload.get("action", "")
-    if action != "published":
+    if action not in ("published", "edited"):
         return web.Response(status=200, text=f"Ignored: action={action}")
 
     release = payload.get("release", {})
