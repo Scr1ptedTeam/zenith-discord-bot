@@ -1,41 +1,63 @@
 import os
+import re
 import hmac
 import hashlib
-import discord
-from discord.ext import commands
-from aiohttp import web
 import asyncio
+import discord
+from aiohttp import web
 
 # ===== КОНФИГ =====
-# Токен: хостинг bothost подставляет BOT_TOKEN из поля "Bot Token".
-# На всякий случай поддерживаем и DISCORD_TOKEN.
-TOKEN = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
+TOKEN = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN") or os.getenv("DISCORD_BOT_TOKEN")
 
-# ID канала Discord — единственная переменная, которую нужно добавить вручную
-CHANNEL_ID = 1587946540775903342
+# Каналы (основные, с changelog)
+CHANNEL_RU = int(os.getenv("DISCORD_CHANNEL_RU", "1587927673345286224"))
+CHANNEL_EN = int(os.getenv("DISCORD_CHANNEL_EN", "1587946540775903342"))
 
-# Секрет для проверки подписи GitHub (необязательно)
+# Каналы (короткие уведомления "скачать")
+DOWNLOAD_RU = int(os.getenv("DISCORD_DOWNLOAD_RU", "1587927671126364180"))
+DOWNLOAD_EN = int(os.getenv("DISCORD_DOWNLOAD_EN", "1587946538607444093"))
+
+# Баннеры
+BANNER_RU = "https://raw.githubusercontent.com/Scr1ptedTeam/Zenith-Launcher/main/discord/banners/ru/04-news.png"
+BANNER_EN = "https://raw.githubusercontent.com/Scr1ptedTeam/Zenith-Launcher/main/discord/banners/en/04-news.png"
+
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
-
-# Порт: bothost передаёт PORT (по умолчанию 3000)
 PORT = int(os.getenv("PORT") or os.getenv("WEBHOOK_PORT", "3000"))
-
 REPO_NAME = "Scr1ptedTeam/Zenith-Launcher"
 
-# Лимиты Discord Embed
 DESCRIPTION_MAX = 4096
 EMBED_TOTAL_MAX = 6000
+
+CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
 # ===== DISCORD =====
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 
 
-def trim_body(body: str, budget: int, url: str) -> str:
-    """Обрезает текст до лимита Discord и добавляет ссылку на полный релиз."""
+def detect_lang(release: dict) -> str:
+    """Возвращает 'ru', если в названии или описании есть кириллица, иначе 'en'."""
+    text = (release.get("name") or "") + "\n" + (release.get("body") or "")
+    return "ru" if CYRILLIC_RE.search(text) else "en"
+
+
+def clean_body(body: str) -> str:
+    """Чистит тело релиза от лишних пустых строк, сохраняя markdown."""
+    if not body:
+        return "_Примечания к релизу не указаны._"
+    # Убираем возможные HTML-комментарии и лишние пробелы
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    body = body.strip()
+    return body or "_Примечания к релизу не указаны._"
+
+
+def trim_body(body: str, budget: int, url: str, lang: str) -> str:
     if len(body) <= budget:
         return body
-    tail = f"\n\n**[Читать полные примечания к релизу]({url})**"
+    if lang == "ru":
+        tail = f"\n\n**[Читать полные примечания к релизу]({url})**"
+    else:
+        tail = f"\n\n**[Read full release notes]({url})**"
     room = budget - len(tail)
     cut = body[:room]
     for sep in ("\n\n", "\n"):
@@ -46,14 +68,15 @@ def trim_body(body: str, budget: int, url: str) -> str:
     return cut.rstrip() + tail
 
 
-def build_embed(release: dict) -> discord.Embed:
+def build_main_embed(release: dict, lang: str) -> discord.Embed:
     tag = release.get("tag_name", "unknown")
     name = release.get("name") or tag
     html_url = release.get("html_url") or f"https://github.com/{REPO_NAME}/releases/tag/{tag}"
-    body = release.get("body") or "_Примечания к релизу не указаны._"
+    body = clean_body(release.get("body"))
     is_prerelease = release.get("prerelease", False)
 
-    color = 0xFFAA00 if is_prerelease else 0x3FB950  # янтарный для pre-release, зелёный для стабильного
+    color = 0xFFAA00 if is_prerelease else 0x3FB950
+    banner = BANNER_RU if lang == "ru" else BANNER_EN
 
     embed = discord.Embed(
         title=f"🚀 {name}",
@@ -61,6 +84,7 @@ def build_embed(release: dict) -> discord.Embed:
         color=color,
         timestamp=discord.utils.utcnow(),
     )
+    embed.set_image(url=banner)
 
     author = release.get("author") or {}
     if author.get("login"):
@@ -71,39 +95,95 @@ def build_embed(release: dict) -> discord.Embed:
         )
 
     body_budget = min(DESCRIPTION_MAX, EMBED_TOTAL_MAX - 900)
-    embed.description = trim_body(body, body_budget, html_url)
+    embed.description = trim_body(body, body_budget, html_url, lang)
 
-    embed.add_field(
-        name="📦 Скачать / Подробнее",
-        value=f"[Открыть страницу релиза]({html_url})",
-        inline=False,
-    )
-    embed.set_footer(text=f"{REPO_NAME} · GitHub Releases")
+    if lang == "ru":
+        embed.add_field(
+            name="📦 Скачать / Подробнее",
+            value=f"[Открыть страницу релиза]({html_url})",
+            inline=False,
+        )
+        embed.set_footer(text=f"{REPO_NAME} · GitHub Releases · RU")
+    else:
+        embed.add_field(
+            name="📦 Download / Details",
+            value=f"[Open release page]({html_url})",
+            inline=False,
+        )
+        embed.set_footer(text=f"{REPO_NAME} · GitHub Releases · EN")
+
     return embed
 
 
-async def send_to_discord(embed: discord.Embed):
-    channel = client.get_channel(CHANNEL_ID)
+def build_main_view(html_url: str, lang: str) -> discord.ui.View:
+    view = discord.ui.View()
+    if lang == "ru":
+        view.add_item(discord.ui.Button(label="Подробнее", emoji="📖", url=html_url, style=discord.ButtonStyle.link))
+        view.add_item(discord.ui.Button(label="Скачать", emoji="⬇️", url=html_url, style=discord.ButtonStyle.link))
+    else:
+        view.add_item(discord.ui.Button(label="Read more", emoji="📖", url=html_url, style=discord.ButtonStyle.link))
+        view.add_item(discord.ui.Button(label="Download", emoji="⬇️", url=html_url, style=discord.ButtonStyle.link))
+    return view
+
+
+def build_download_embed(release: dict, lang: str) -> discord.Embed:
+    tag = release.get("tag_name", "unknown")
+    name = release.get("name") or tag
+    html_url = release.get("html_url") or f"https://github.com/{REPO_NAME}/releases/tag/{tag}"
+    is_prerelease = release.get("prerelease", False)
+    color = 0xFFAA00 if is_prerelease else 0x3FB950
+
+    if lang == "ru":
+        title = f"⬇️ Доступно обновление {tag}"
+        desc = f"**{name}**\n\n[Скачать релиз]({html_url})"
+        footer = f"{REPO_NAME} · Скачать"
+    else:
+        title = f"⬇️ Update available {tag}"
+        desc = f"**{name}**\n\n[Download release]({html_url})"
+        footer = f"{REPO_NAME} · Download"
+
+    embed = discord.Embed(title=title, description=desc, url=html_url, color=color)
+    embed.set_footer(text=footer)
+    return embed
+
+
+async def send_message(channel_id: int, embed: discord.Embed, view: discord.ui.View | None = None):
+    channel = client.get_channel(channel_id)
     if channel is None:
-        print(f"[ERROR] Канал {CHANNEL_ID} не найден")
+        print(f"[ERROR] Канал {channel_id} не найден", flush=True)
         return
     try:
-        await channel.send(embed=embed)
-        print(f"[OK] Уведомление отправлено в #{channel.name}")
+        if view:
+            await channel.send(embed=embed, view=view)
+        else:
+            await channel.send(embed=embed)
+        print(f"[OK] Отправлено в #{channel.name} ({channel_id})", flush=True)
     except discord.HTTPException as e:
-        print(f"[ERROR] Не удалось отправить: {e}")
+        print(f"[ERROR] Не удалось отправить в {channel_id}: {e}", flush=True)
+
+
+async def handle_release(release: dict):
+    lang = detect_lang(release)
+    html_url = release.get("html_url") or f"https://github.com/{REPO_NAME}/releases/tag/{release.get('tag_name', 'unknown')}"
+
+    main_channel = CHANNEL_RU if lang == "ru" else CHANNEL_EN
+    download_channel = DOWNLOAD_RU if lang == "ru" else DOWNLOAD_EN
+
+    main_embed = build_main_embed(release, lang)
+    main_view = build_main_view(html_url, lang)
+    await send_message(main_channel, main_embed, main_view)
+
+    download_embed = build_download_embed(release, lang)
+    await send_message(download_channel, download_embed)
 
 
 # ===== WEBHOOK SERVER =====
 async def handle_github_webhook(request: web.Request) -> web.Response:
     raw = await request.read()
 
-    # Проверка подписи, если задан секрет
     if WEBHOOK_SECRET:
         sig = request.headers.get("X-Hub-Signature-256", "")
-        expected = "sha256=" + hmac.new(
-            WEBHOOK_SECRET.encode(), raw, hashlib.sha256
-        ).hexdigest()
+        expected = "sha256=" + hmac.new(WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return web.Response(status=403, text="Invalid signature")
 
@@ -121,9 +201,7 @@ async def handle_github_webhook(request: web.Request) -> web.Response:
         return web.Response(status=200, text=f"Ignored: action={action}")
 
     release = payload.get("release", {})
-    embed = build_embed(release)
-    asyncio.create_task(send_to_discord(embed))
-
+    asyncio.create_task(handle_release(release))
     return web.Response(status=200, text="OK")
 
 
@@ -139,13 +217,14 @@ async def start_webhook_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"[INFO] Webhook-сервер запущен на порту {PORT}")
+    print(f"[INFO] Webhook-сервер запущен на порту {PORT}", flush=True)
 
 
 @client.event
 async def on_ready():
-    print(f"[INFO] Бот вошёл как {client.user}")
-    print(f"[INFO] Канал: {CHANNEL_ID}")
+    print(f"[INFO] Бот вошёл как {client.user}", flush=True)
+    print(f"[INFO] RU main={CHANNEL_RU}, EN main={CHANNEL_EN}", flush=True)
+    print(f"[INFO] RU download={DOWNLOAD_RU}, EN download={DOWNLOAD_EN}", flush=True)
     if not hasattr(client, "_webhook_started"):
         client._webhook_started = True
         asyncio.create_task(start_webhook_server())
@@ -153,7 +232,5 @@ async def on_ready():
 
 if __name__ == "__main__":
     if not TOKEN:
-        raise SystemExit("Не найден токен бота (BOT_TOKEN / DISCORD_TOKEN)")
-    if CHANNEL_ID == 0:
-        raise SystemExit("Не задан DISCORD_CHANNEL_ID")
+        raise SystemExit("Не найден токен (BOT_TOKEN / DISCORD_TOKEN / DISCORD_BOT_TOKEN)")
     client.run(TOKEN)
