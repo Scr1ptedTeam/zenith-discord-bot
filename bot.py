@@ -9,15 +9,15 @@ from aiohttp import web
 # ===== КОНФИГ =====
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN") or os.getenv("DISCORD_BOT_TOKEN")
 
-# Каналы (основные, с changelog)
+# Каналы обновлений (полный changelog)
 CHANNEL_RU = int(os.getenv("DISCORD_CHANNEL_RU", "1587927673345286224"))
 CHANNEL_EN = int(os.getenv("DISCORD_CHANNEL_EN", "1587946540775903342"))
 
-# Каналы (короткие уведомления "скачать")
+# Каналы скачивания (короткие ссылки)
 DOWNLOAD_RU = int(os.getenv("DISCORD_DOWNLOAD_RU", "1587927671126364180"))
 DOWNLOAD_EN = int(os.getenv("DISCORD_DOWNLOAD_EN", "1587946538607444093"))
 
-# Баннеры
+# Баннеры (обязательно raw.githubusercontent.com, иначе Discord не покажет картинку)
 BANNER_RU = "https://raw.githubusercontent.com/Scr1ptedTeam/Zenith-Launcher/main/discord/banners/ru/04-news.png"
 BANNER_EN = "https://raw.githubusercontent.com/Scr1ptedTeam/Zenith-Launcher/main/discord/banners/en/04-news.png"
 
@@ -30,34 +30,38 @@ EMBED_TOTAL_MAX = 6000
 
 CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
+# Защита от дублирования (один и тот же релиз не обрабатывается дважды)
+processed_releases = set()
+
 # ===== DISCORD =====
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 
 
 def detect_lang(release: dict) -> str:
-    """Возвращает 'ru', если в названии или описании есть кириллица, иначе 'en'."""
+    """Определяет язык релиза: 'ru', если есть кириллица, иначе 'en'."""
     text = (release.get("name") or "") + "\n" + (release.get("body") or "")
     return "ru" if CYRILLIC_RE.search(text) else "en"
 
 
 def clean_body(body: str) -> str:
-    """Чистит тело релиза от лишних пустых строк, сохраняя markdown."""
+    """Убирает HTML-комментарии и пустые хвосты, сохраняя markdown."""
     if not body:
         return "_Примечания к релизу не указаны._"
-    # Убираем возможные HTML-комментарии и лишние пробелы
-    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    body = body.strip()
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S).strip()
     return body or "_Примечания к релизу не указаны._"
 
 
 def trim_body(body: str, budget: int, url: str, lang: str) -> str:
+    """Обрезает описание до лимита Discord и добавляет ссылку на полный текст."""
     if len(body) <= budget:
         return body
-    if lang == "ru":
-        tail = f"\n\n**[Читать полные примечания к релизу]({url})**"
-    else:
-        tail = f"\n\n**[Read full release notes]({url})**"
+
+    tail = (
+        f"\n\n**[Читать полные примечания к релизу]({url})**"
+        if lang == "ru"
+        else f"\n\n**[Read full release notes]({url})**"
+    )
     room = budget - len(tail)
     cut = body[:room]
     for sep in ("\n\n", "\n"):
@@ -163,6 +167,13 @@ async def send_message(channel_id: int, embed: discord.Embed, view: discord.ui.V
 
 
 async def handle_release(release: dict):
+    # Защита от дублей по ID релиза
+    release_id = release.get("id")
+    if release_id in processed_releases:
+        print(f"[SKIP] Релиз {release_id} уже обработан", flush=True)
+        return
+    processed_releases.add(release_id)
+
     lang = detect_lang(release)
     html_url = release.get("html_url") or f"https://github.com/{REPO_NAME}/releases/tag/{release.get('tag_name', 'unknown')}"
 
@@ -197,10 +208,14 @@ async def handle_github_webhook(request: web.Request) -> web.Response:
         return web.Response(status=400, text="Invalid JSON")
 
     action = payload.get("action", "")
-    if action not in ("published"):
+    # Реагируем ТОЛЬКО на публикацию. Draft, edited, created, released — игнорируем.
+    if action != "published":
         return web.Response(status=200, text=f"Ignored: action={action}")
 
     release = payload.get("release", {})
+    if release.get("draft", False):
+        return web.Response(status=200, text="Ignored: draft release")
+
     asyncio.create_task(handle_release(release))
     return web.Response(status=200, text="OK")
 
